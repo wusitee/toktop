@@ -530,36 +530,57 @@ fn antigravity_counts_failed_calls_without_counting_successful_step_copies() {
          CREATE TABLE gen_metadata (idx integer, data blob);",
     )
     .unwrap();
-    let blob = generation(
-        None,
-        &[(2, 100), (9, 10)],
-        "success",
-        "gemini-3.8-flash",
-        None,
-        Some(1_790_000_100),
-    );
-    conn.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [&blob])
+    // Two models, so attribution cannot fall back to the sole model.
+    for (index, response, model) in [
+        (0, "success", "gemini-3.8-flash"),
+        (1, "pro", "gemini-4-pro"),
+    ] {
+        let blob = generation(
+            None,
+            &[(2, 100), (9, 10)],
+            response,
+            model,
+            None,
+            Some(1_790_000_100),
+        );
+        conn.execute(
+            "INSERT INTO gen_metadata VALUES (?1, ?2)",
+            rusqlite::params![index, blob],
+        )
         .unwrap();
-    let chat = parse::proto::bytes(&blob, 1).unwrap();
-    let success = parse::proto::bytes(chat, 4).unwrap();
+    }
+    let mut success = Vec::new();
+    for (field, value) in [(2, 100), (9, 10)] {
+        field_varint(&mut success, field, value);
+    }
+    let mut success_with_id = success.clone();
+    field_bytes(&mut success_with_id, 11, b"success");
     let mut failure = Vec::new();
     for (field, value) in [(2, 20), (3, 30), (5, 200), (10, 30)] {
         field_varint(&mut failure, field, value);
     }
     let mut model_only = Vec::new();
     field_varint(&mut model_only, 1, 1319);
-    for (index, kind, usage) in [
-        (1, 15, success),
-        (2, 23, failure.as_slice()),
-        (3, 23, failure.as_slice()), // Distinct calls can have identical counts.
-        (4, 23, model_only.as_slice()), // A failed call with no recorded usage.
-        (5, 23, success),            // A response id already counted in gen_metadata.
+    // A present, empty generation reference encodes generation index zero.
+    let first = Vec::new();
+    let mut second = Vec::new();
+    field_varint(&mut second, 3, 1);
+    for (index, kind, usage, reference) in [
+        // A successful planner copy without a response id to deduplicate it.
+        (1, 15, success.as_slice(), Some(first.as_slice())),
+        (2, 23, failure.as_slice(), Some(first.as_slice())),
+        // Distinct calls can have identical counts.
+        (3, 23, failure.as_slice(), Some(second.as_slice())),
+        (4, 23, model_only.as_slice(), Some(first.as_slice())), // No recorded usage.
+        (5, 23, success_with_id.as_slice(), Some(first.as_slice())), // Already counted.
+        (6, 23, failure.as_slice(), None),                      // No generation, ambiguous model.
     ] {
         let mut step = Vec::new();
         field_bytes(&mut step, 1, &timestamp(1_790_000_000 + index));
         field_bytes(&mut step, 9, usage);
-        // A present, empty generation reference encodes generation index zero.
-        field_bytes(&mut step, 20, &[]);
+        if let Some(reference) = reference {
+            field_bytes(&mut step, 20, reference);
+        }
         conn.execute(
             "INSERT INTO steps VALUES (?1, ?2, ?3)",
             rusqlite::params![index as i64, kind, step],
@@ -567,14 +588,21 @@ fn antigravity_counts_failed_calls_without_counting_successful_step_copies() {
         .unwrap();
     }
     let (session, _) = parse::parse_full(Tool::Antigravity, &path).unwrap();
-    assert_eq!(session.events.len(), 3);
-    assert_eq!(session.models, ["gemini-3.8-flash"]);
-    assert_eq!(session.events[1].ts, 1_790_000_002_000);
-    assert_eq!(session.events[2].ts, 1_790_000_003_000);
-    assert_eq!(session.events[1].tokens.total(), 250);
-    assert_eq!(session.events[1].tokens.reasoning, 30);
-    assert_eq!(session.events[1].tokens.output, 0);
-    assert_ne!(session.events[1].key, session.events[2].key);
+    let model = |event: &toktop::model::Event| session.models[event.model as usize].as_str();
+    let failed = &session.events[2..];
+    assert_eq!(session.events.len(), 5);
+    assert_eq!(
+        failed.iter().map(model).collect::<Vec<_>>(),
+        ["gemini-3.8-flash", "gemini-4-pro", "unknown"]
+    );
+    assert_eq!(
+        failed.iter().map(|event| event.ts).collect::<Vec<_>>(),
+        [1_790_000_002_000, 1_790_000_003_000, 1_790_000_006_000]
+    );
+    assert_eq!(failed[0].tokens.total(), 250);
+    assert_eq!(failed[0].tokens.reasoning, 30);
+    assert_eq!(failed[0].tokens.output, 0);
+    assert_ne!(failed[0].key, failed[1].key);
 }
 
 #[test]
