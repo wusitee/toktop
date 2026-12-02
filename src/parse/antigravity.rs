@@ -1,7 +1,7 @@
 //! Antigravity conversations: `~/.gemini/antigravity{,-cli}/conversations/<uuid>.db`.
 //!
 //! Each `gen_metadata` row is one generation, a protobuf without a published
-//! schema. Field numbers follow tokscale's reverse-engineered layout:
+//! schema. Field numbers extend tokscale's reverse-engineered layout:
 //!
 //! - root `#1` chatModel: `#4` usage, `#9.#4` legacy timestamp, `#11` time to
 //!   first token and `#12` streaming duration (`google.protobuf.Duration`,
@@ -55,7 +55,11 @@ pub fn parse(path: &Path) -> io::Result<Session> {
         .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
         .map_err(to_io)?;
     let has = |name: &str| tables.iter().any(|table| table == name);
-    if !has("gen_metadata") {
+    let has_step_types = has("steps")
+        && conn
+            .column_exists(None, "steps", "step_type")
+            .map_err(to_io)?;
+    if !has("gen_metadata") && !has_step_types {
         return Ok(session);
     }
 
@@ -87,16 +91,18 @@ pub fn parse(path: &Path) -> io::Result<Session> {
         StepTimestamps::default()
     };
 
-    let mut stmt = conn
-        .prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
-        .map_err(to_io)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .map_err(to_io)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(to_io)?;
+    let rows = if has("gen_metadata") {
+        conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(to_io)?
+    } else {
+        Vec::new()
+    };
     let models = SessionModels::from_blobs(rows.iter().map(|(_, blob)| blob.as_slice()));
     let mut seen = HashSet::new();
     for (gen_index, blob) in &rows {
@@ -145,11 +151,7 @@ pub fn parse(path: &Path) -> io::Result<Session> {
     }
     // Failed calls are absent from gen_metadata. Successful planner steps are
     // copies of generations and must not be counted a second time.
-    if has("steps")
-        && conn
-            .column_exists(None, "steps", "step_type")
-            .map_err(to_io)?
-    {
+    if has_step_types {
         let mut stmt = conn
             .prepare("SELECT idx, metadata FROM steps WHERE step_type = 23 ORDER BY idx")
             .map_err(to_io)?;
