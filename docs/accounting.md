@@ -39,11 +39,12 @@ Forked threads (`forked_from_id`, `parent_thread_id` or `source.subagent.thread_
 
 ## Antigravity
 
-Source: `gen_metadata` rows, each a protobuf without a published schema. Field numbers follow tokscale's reverse-engineered layout.
+Source: `gen_metadata` rows and failed model-call steps, each a protobuf without a published schema.
 
 | Field | Meaning |
 |---|---|
-| `chatModel.usage.#1 + #2` | Input (fixed system prompt + new input) |
+| `chatModel.usage.#1` | Model enum, excluded from token counts |
+| `chatModel.usage.#2` | Input |
 | `chatModel.usage.#5` | Cache read |
 | `chatModel.usage.#9` | Output |
 | `chatModel.usage.#10` | Thinking, disjoint from output |
@@ -59,6 +60,8 @@ Source: `gen_metadata` rows, each a protobuf without a published schema. Field n
 2. The referenced step's metadata (`root.#2` → `steps.idx`).
 3. A planner response step (`step_type = 15`) joined by response id (`metadata.#9.#11`), then by generation index (`metadata.#20.#3`).
 4. Session creation time, or the file's mtime.
+
+**Failed calls.** Steps with `step_type = 23` can carry billed usage in `metadata.#9` without a `gen_metadata` row. They use the same token fields, the step timestamp, and the model of the generation referenced by `metadata.#20.#3` (an omitted index means zero). Without a matching generation, the conversation's unambiguous single model is used, or `unknown`. Response ids deduplicate these calls against generations; calls without an id use the conversation id and step index. Successful planner steps are copies of generation usage and are not counted again.
 
 ## Pi
 
@@ -102,7 +105,7 @@ Each event may carry a response time (`duration_ms`): from the request, the late
 - **Pi.** The message `timestamp` (set when the response starts) to the entry's write time.
 - **Kimi Code.** The first `llm.request` of the agent loop (`kind` `loop`) since the previous turn usage, to the next `turn`-scope `usage.record`. `turn.prompt` and `turn.ended` drop a request left unanswered by a cancelled, failed or interrupted turn. Retries are included; side calls and `session`-scope usage neither start nor end a request.
 - **dsh.** The step's `step/start`, or the latest `llm/retry-started`, to its `assistant/message`, `assistant/attempt` or usage sample; a compaction's `compaction/start` to its summary.
-- **Antigravity.** The generation's `time_to_first_token` (`chatModel.#11`) plus its `streaming_duration` (`chatModel.#12`), both recorded by Antigravity. They cover only the final attempt and failed attempts record no duration, so a retried generation (`chatModel.#14` above zero or an attempt in `chatModel.#17` with an error) has no duration; so does one missing either field.
+- **Antigravity.** The generation's `time_to_first_token` (`chatModel.#11`) plus its `streaming_duration` (`chatModel.#12`), both recorded by Antigravity. They cover only the final attempt and failed attempts record no duration, so a retried generation (`chatModel.#14` above zero or an attempt in `chatModel.#17` with an error) has no duration; so does one missing either field, and so do failed calls.
 
 Times of zero or over 15 minutes (a lost request start) are discarded. Average speed is the ratio of sums, output plus reasoning tokens over response time, across timed requests; untimed requests do not count. Rows, sessions and model days average over their own requests; the widget's SPEED tile averages the latest 20 timed requests, whatever the period, so it follows the model in use.
 
@@ -120,3 +123,5 @@ A keyed copy that carries only a raw cache split stays pending for later copies.
 ## Known differences from tokscale
 
 When a Codex counter restarts after compaction and the new total equals the request's own usage, toktop counts the request; tokscale treats it as a duplicate.
+
+For Antigravity, toktop treats `chatModel.usage.#1` as a model enum rather than input tokens, and also counts failed model calls from `steps`; tokscale adds `#1` to input and reads only `gen_metadata`.

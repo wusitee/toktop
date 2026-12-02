@@ -1,16 +1,18 @@
 //! Antigravity conversations: `~/.gemini/antigravity{,-cli}/conversations/<uuid>.db`.
 //!
 //! Each `gen_metadata` row is one generation, a protobuf without a published
-//! schema. Field numbers follow tokscale's reverse-engineered layout:
+//! schema. Field numbers extend tokscale's reverse-engineered layout:
 //!
 //! - root `#1` chatModel: `#4` usage, `#9.#4` legacy timestamp, `#11` time to
 //!   first token and `#12` streaming duration (`google.protobuf.Duration`,
 //!   final attempt only), `#14` retries, `#17` attempts (`#3` error), `#19`
 //!   model id
-//! - usage: `#1` system prompt + `#2` new input, `#5` cache read, `#9` output,
+//! - usage: `#1` model enum (not tokens), `#2` input, `#5` cache read, `#9` output,
 //!   `#10` thinking (disjoint from `#9`), `#11` responseId
 //! - root `#2`: index into `steps`, whose `metadata.#1` is the step timestamp;
 //!   planner responses also join by `metadata.#9.#11` or `metadata.#20.#3`
+//! - failed model calls (`steps.step_type = 23`): usage in `metadata.#9`,
+//!   model from the generation referenced by `metadata.#20.#3`
 //! - `trajectory_metadata_blob`: `#1.#1` workspace URI, `#2` created-at
 //!
 //! Titles come from `conversation_summaries.db` next to `conversations/`.
@@ -53,7 +55,11 @@ pub fn parse(path: &Path) -> io::Result<Session> {
         .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
         .map_err(to_io)?;
     let has = |name: &str| tables.iter().any(|table| table == name);
-    if !has("gen_metadata") {
+    let has_step_types = has("steps")
+        && conn
+            .column_exists(None, "steps", "step_type")
+            .map_err(to_io)?;
+    if !has("gen_metadata") && !has_step_types {
         return Ok(session);
     }
 
@@ -85,36 +91,29 @@ pub fn parse(path: &Path) -> io::Result<Session> {
         StepTimestamps::default()
     };
 
-    let mut stmt = conn
-        .prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
-        .map_err(to_io)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .map_err(to_io)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(to_io)?;
+    let rows = if has("gen_metadata") {
+        conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(to_io)?
+    } else {
+        Vec::new()
+    };
     let models = SessionModels::from_blobs(rows.iter().map(|(_, blob)| blob.as_slice()));
     let mut seen = HashSet::new();
-    for (gen_index, blob) in rows {
-        let Some(chat) = proto::bytes(&blob, 1) else {
+    for (gen_index, blob) in &rows {
+        let Some(chat) = proto::bytes(blob, 1) else {
             continue;
         };
         let Some(usage) = proto::bytes(chat, 4) else {
             continue;
         };
 
-        let tokens = Tokens {
-            input: proto::varint(usage, 1)
-                .unwrap_or(0)
-                .saturating_add(proto::varint(usage, 2).unwrap_or(0)),
-            output: proto::varint(usage, 9).unwrap_or(0),
-            cache_read: proto::varint(usage, 5).unwrap_or(0),
-            cache_write: 0,
-            cache_write_1h: 0,
-            reasoning: proto::varint(usage, 10).unwrap_or(0),
-        };
+        let tokens = usage_tokens(usage);
         if tokens.is_empty() {
             continue;
         }
@@ -129,19 +128,14 @@ pub fn parse(path: &Path) -> io::Result<Session> {
             .and_then(|generation| proto::bytes(generation, 4))
             .and_then(proto::timestamp_ms)
             .filter(|ts| *ts > 0)
-            .or_else(|| step_index(&blob).and_then(|index| step_times.by_step.get(&index).copied()))
+            .or_else(|| step_index(blob).and_then(|index| step_times.by_step.get(&index).copied()))
             .or_else(|| {
                 key.as_deref()
                     .and_then(|id| step_times.by_response.get(id).copied())
             })
-            .or_else(|| step_times.by_generation.get(&gen_index).copied())
+            .or_else(|| step_times.by_generation.get(gen_index).copied())
             .unwrap_or(fallback_ms);
-        let response_model = non_empty_string(chat, 19);
-        let model = response_model
-            .filter(|model| !is_routing_label(model))
-            .or_else(|| models.recover(chat))
-            .or(response_model)
-            .unwrap_or("unknown");
+        let model = models.resolve(chat);
         let model = session.model_index(model);
         session.events.push(Event {
             effort: None,
@@ -155,7 +149,78 @@ pub fn parse(path: &Path) -> io::Result<Session> {
             duration_ms: response_ms(chat),
         });
     }
+    // Failed calls are absent from gen_metadata. Successful planner steps are
+    // copies of generations and must not be counted a second time.
+    if has_step_types {
+        let mut stmt = conn
+            .prepare("SELECT idx, metadata FROM steps WHERE step_type = 23 ORDER BY idx")
+            .map_err(to_io)?;
+        let failed = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+            })
+            .map_err(to_io)?;
+        for row in failed {
+            let (index, metadata) = row.map_err(to_io)?;
+            let Some(metadata) = metadata else { continue };
+            let Some(usage) = proto::bytes(&metadata, 9) else {
+                continue;
+            };
+            let tokens = usage_tokens(usage);
+            if tokens.is_empty() {
+                continue;
+            }
+            let response = proto::string(usage, 11);
+            if let Some(response) = response
+                && !seen.insert(response.into())
+            {
+                continue;
+            }
+            let generation = proto::bytes(&metadata, 20)
+                .map(|reference| proto::varint(reference, 3).unwrap_or(0));
+            let chat = generation.and_then(|generation| {
+                rows.iter()
+                    .find(|(index, _)| u64::try_from(*index).ok() == Some(generation))
+                    .and_then(|(_, blob)| proto::bytes(blob, 1))
+            });
+            let model = chat
+                .map(|chat| models.resolve(chat))
+                .or(models.sole_model.as_deref())
+                .unwrap_or("unknown");
+            let model = session.model_index(model);
+            session.events.push(Event {
+                effort: None,
+                ts: step_times
+                    .by_step
+                    .get(&(index as u64))
+                    .copied()
+                    .unwrap_or(fallback_ms),
+                model,
+                tokens,
+                tier: ServiceTier::Standard,
+                key: Some(
+                    response
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("antigravity:{}:step:{index}", session.id))
+                        .into(),
+                ),
+                input_is_split: false,
+                cache_write_1h_raw: 0,
+                duration_ms: 0,
+            });
+        }
+    }
     Ok(session)
+}
+
+fn usage_tokens(usage: &[u8]) -> Tokens {
+    Tokens {
+        input: proto::varint(usage, 2).unwrap_or(0),
+        output: proto::varint(usage, 9).unwrap_or(0),
+        cache_read: proto::varint(usage, 5).unwrap_or(0),
+        reasoning: proto::varint(usage, 10).unwrap_or(0),
+        ..Tokens::default()
+    }
 }
 
 /// Display labels only join rows to machine ids observed in this conversation.
@@ -219,6 +284,15 @@ impl SessionModels {
             Some(label) => self.by_display.get(label).map(String::as_str),
             None => self.sole_model.as_deref(),
         }
+    }
+
+    fn resolve<'a>(&'a self, chat: &'a [u8]) -> &'a str {
+        let response_model = non_empty_string(chat, 19);
+        response_model
+            .filter(|model| !is_routing_label(model))
+            .or_else(|| self.recover(chat))
+            .or(response_model)
+            .unwrap_or("unknown")
     }
 }
 

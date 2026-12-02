@@ -453,7 +453,7 @@ fn antigravity_reads_generation_metadata() {
     let timed = |response: &str, failed_attempt: bool| {
         let blob = generation(
             Some(2),
-            &[(1, 1000), (2, 500), (5, 200), (9, 30), (10, 70)],
+            &[(1, 1026), (2, 500), (5, 200), (9, 30), (10, 70)],
             response,
             "gemini-3.8-flash-n",
             None,
@@ -510,7 +510,7 @@ fn antigravity_reads_generation_metadata() {
     assert_eq!(
         event.tokens,
         Tokens {
-            input: 1500,
+            input: 500,
             output: 30,
             cache_read: 200,
             cache_write: 0,
@@ -518,6 +518,91 @@ fn antigravity_reads_generation_metadata() {
             reasoning: 70,
         }
     );
+}
+
+#[test]
+fn antigravity_counts_failed_calls_without_counting_successful_step_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attempts.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE steps (idx integer, step_type integer, metadata blob);
+         CREATE TABLE gen_metadata (idx integer, data blob);",
+    )
+    .unwrap();
+    // Two models, so attribution cannot fall back to the sole model.
+    for (index, response, model) in [
+        (0, "success", "gemini-3.8-flash"),
+        (1, "pro", "gemini-4-pro"),
+    ] {
+        let blob = generation(
+            None,
+            &[(2, 100), (9, 10)],
+            response,
+            model,
+            None,
+            Some(1_790_000_100),
+        );
+        conn.execute(
+            "INSERT INTO gen_metadata VALUES (?1, ?2)",
+            rusqlite::params![index, blob],
+        )
+        .unwrap();
+    }
+    let mut success = Vec::new();
+    for (field, value) in [(2, 100), (9, 10)] {
+        field_varint(&mut success, field, value);
+    }
+    let mut success_with_id = success.clone();
+    field_bytes(&mut success_with_id, 11, b"success");
+    let mut failure = Vec::new();
+    for (field, value) in [(2, 20), (3, 30), (5, 200), (10, 30)] {
+        field_varint(&mut failure, field, value);
+    }
+    let mut model_only = Vec::new();
+    field_varint(&mut model_only, 1, 1319);
+    // A present, empty generation reference encodes generation index zero.
+    let first = Vec::new();
+    let mut second = Vec::new();
+    field_varint(&mut second, 3, 1);
+    for (index, kind, usage, reference) in [
+        // A successful planner copy without a response id to deduplicate it.
+        (1, 15, success.as_slice(), Some(first.as_slice())),
+        (2, 23, failure.as_slice(), Some(first.as_slice())),
+        // Distinct calls can have identical counts.
+        (3, 23, failure.as_slice(), Some(second.as_slice())),
+        (4, 23, model_only.as_slice(), Some(first.as_slice())), // No recorded usage.
+        (5, 23, success_with_id.as_slice(), Some(first.as_slice())), // Already counted.
+        (6, 23, failure.as_slice(), None),                      // No generation, ambiguous model.
+    ] {
+        let mut step = Vec::new();
+        field_bytes(&mut step, 1, &timestamp(1_790_000_000 + index));
+        field_bytes(&mut step, 9, usage);
+        if let Some(reference) = reference {
+            field_bytes(&mut step, 20, reference);
+        }
+        conn.execute(
+            "INSERT INTO steps VALUES (?1, ?2, ?3)",
+            rusqlite::params![index as i64, kind, step],
+        )
+        .unwrap();
+    }
+    let (session, _) = parse::parse_full(Tool::Antigravity, &path).unwrap();
+    let model = |event: &toktop::model::Event| session.models[event.model as usize].as_str();
+    let failed = &session.events[2..];
+    assert_eq!(session.events.len(), 5);
+    assert_eq!(
+        failed.iter().map(model).collect::<Vec<_>>(),
+        ["gemini-3.8-flash", "gemini-4-pro", "unknown"]
+    );
+    assert_eq!(
+        failed.iter().map(|event| event.ts).collect::<Vec<_>>(),
+        [1_790_000_002_000, 1_790_000_003_000, 1_790_000_006_000]
+    );
+    assert_eq!(failed[0].tokens.total(), 250);
+    assert_eq!(failed[0].tokens.reasoning, 30);
+    assert_eq!(failed[0].tokens.output, 0);
+    assert_ne!(failed[0].key, failed[1].key);
 }
 
 #[test]
@@ -792,7 +877,7 @@ fn antigravity_recovers_models_without_guessing_from_labels() {
         for (index, (model, label)) in rows.iter().enumerate() {
             let blob = generation(
                 None,
-                &[(1, 100)],
+                &[(2, 100)],
                 &format!("response-{index}"),
                 model,
                 *label,
@@ -862,7 +947,7 @@ fn antigravity_prefers_legacy_timestamp_then_joins_steps_by_response_or_generati
     ] {
         let blob = generation(
             step,
-            &[(1, 1)],
+            &[(2, 1)],
             response,
             "gemini-3.8-flash-n",
             None,
